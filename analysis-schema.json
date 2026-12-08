@@ -1,0 +1,99 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "summary",
+    "risk",
+    "nextStep",
+    "supervisoryDirective",
+    "recommendations",
+    "driveRecommendations",
+    "generatedRecommendations",
+    "applicationRecommendations"
+  ],
+  "properties": {
+    "summary": {
+      "type": "string"
+    },
+    "risk": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "warning",
+        "critical"
+      ]
+    },
+    "nextStep": {
+      "type": "string"
+    },
+    "supervisoryDirective": {
+      "type": "string"
+    },
+    "recommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "action",
+          "reason"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "cleanup",
+              "keep",
+              "review"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "driveRecommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "action", "reason"],
+        "properties": {
+          "id": { "type": "string" },
+          "action": { "type": "string", "enum": ["cleanup", "keep", "review"] },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "generatedRecommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["candidateId", "reason"],
+        "properties": {
+          "candidateId": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "applicationRecommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["appId", "action", "reason"],
+        "properties": {
+          "appId": { "type": "string" },
+          "action": { "type": "string", "enum": ["keep", "review"] },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "accentHex": "#08AFC1",
+  "backgroundHex": "#F4F7F6",
+  "heroHex": "#0D1A2B",
+  "colorMode": "system",
+  "fontFamily": "system",
+  "fontDesign": "default",
+  "fontSize": 13,
+  "sectionSpacing": 24,
+  "cardRadius": 20
+}

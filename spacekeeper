@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Readable CLI for Space Keeper's local storage workflows and chat-driven recovery."""
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import application_inventory
+import generated_cleanup
+import recovery_scan
+import space_auto_maintain
+import space_watchdog
+import steward
+
+
+def _json(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _gib(bytes_value):
+    return float(bytes_value or 0) / (1024 ** 3)
+
+
+def _status():
+    data = steward.snapshot()
+    goal = float(data.get('goalGB') or 0)
+    free = float(data.get('freeGB') or 0)
+    return {'status': 'ok', 'capturedAt': data.get('capturedAt'), 'freeGB': round(free, 2),
+            'goalGB': goal, 'shortfallGB': round(max(0, goal - free), 2),
+            'reserveGiB': data.get('reserveGiB'), 'reservedGiB': data.get('reservedGiB'),
+            'safePeakGiB': data.get('safePeakGiB')}
+
+
+def _apps():
+    report = application_inventory.inventory()
+    return [{key: row.get(key) for key in ('id', 'name', 'bundleId', 'version',
+             'allocatedBytesEstimate', 'lastUsedEvidence', 'lastUsedAt', 'running',
+             'recommendationEligible')}
+            for row in report.get('items', []) if row.get('bundleId')]
+
+
+def _scan(refresh):
+    state = steward.STATE / 'recovery-scan.json'
+    result = recovery_scan.scan(steward.read(state, None), refresh=refresh)
+    steward.save(state, result)
+    return result
+
+
+def _cleanup_preview():
+    tasks = steward.task_checkpoints()
+    if tasks.get('status') != 'ok':
+        raise RuntimeError('현재 작업 목록을 읽지 못했습니다. 후보 검토를 중단했습니다.')
+    inventory = generated_cleanup.refresh_inventory([row.get('repo', '') for row in tasks.get('items', [])])
+    steward.save(steward.STATE / 'candidate-roots.json', inventory)
+    result = generated_cleanup.review(tasks)
+    result['inventory'] = inventory
+    steward.save(steward.STATE / 'generated-review.json', result)
+    return result
+
+
+def _paths(refresh=False):
+    report = steward.cached_review('paths.json', steward.path_review, refresh=refresh)
+    return {'status': report.get('status'), 'observedAt': report.get('observedAt'),
+            'reused': report.get('reused', False), 'incomplete': report.get('incomplete', True),
+            'roots': report.get('roots', []), 'items': report.get('items', []),
+            'note': report.get('note', '')}
+
+
+def _drill(path):
+    report = steward.path_drill(path)
+    steward.save(steward.STATE / 'path-drill.json', report)
+    return report
+
+
+def _task_rows(query, limit):
+    result = steward.task_checkpoints()
+    if result.get('status') != 'ok':
+        raise RuntimeError('공유 작업 체크포인트를 읽지 못했습니다.')
+    rows = result.get('items', [])
+    if query:
+        rows = [row for row in rows if any(query.casefold() in value.casefold()
+                for value in row.values() if isinstance(value, str))]
+    return {'status': 'ok', 'notMarkedCompleteOrCancelled': len(result.get('items', [])),
+            'matched': len(rows), 'shown': min(len(rows), limit), 'items': rows[:limit]}
+
+
+def _chat(args):
+    if args.confirmed and not args.execute:
+        raise steward.ChatRecoveryError(
+            '--confirmed는 --execute와 함께 지정해야 합니다.',
+            code='invalid_arguments',
+        )
+    if args.execute and not args.confirmed:
+        raise steward.ChatRecoveryError(
+            '실행을 시작하려면 --execute와 --confirmed를 함께 지정해 명시적으로 승인해야 합니다.',
+            code='confirmation_required',
+        )
+    return steward.chat_storage_recovery(
+        args.question,
+        execute=args.execute,
+        execution_authorized=bool(args.execute and args.confirmed),
+        target_gb=args.target_gb,
+        recover_gb=args.recover_gb,
+        max_actions=args.max_actions,
+        max_no_progress=args.max_no_progress,
+        timeout_ms=args.timeout_ms,
+        router_url=args.router_url,
+        task_key=args.task_key,
+    )
+
+
+def _parser():
+    parser = argparse.ArgumentParser(
+        prog='spacekeeper',
+        description='Space Keeper의 로컬 저장 공간 상태·후보 조회 및 채팅 기반 안전 캐시 복구 CLI입니다. 기본 동작은 읽기 전용이며 chat --execute --confirmed 시에만 검증된 생성 캐시 및 로컬 Google Drive File Provider 캐시를 회수합니다.',
+        epilog='자격 증명은 CLI 인자로 받지 않습니다. 원본 소스·작업트리·사용자 데이터·설치 앱·클라우드 Google Drive 원본은 삭제하지 않습니다.')
+    commands = parser.add_subparsers(dest='area', required=True)
+    status = commands.add_parser('status', help='현재 여유 공간, 목표 부족량, 예약 용량')
+    status.add_argument('--json', action='store_true', help='기계 판독용 JSON')
+    chat = commands.add_parser('chat', help='Only Chat 로컬 라우터로 저장 공간 복구 계획 생성 (기본 계획 전용; --execute --confirmed 함께 지정 시 안전 생성 캐시 및 검증된 로컬 Drive 캐시 실행)')
+    chat.add_argument('question', help='저장 공간 복구 요청 문장')
+    chat.add_argument('--execute', action='store_true',
+                      help='검증된 모델 추천 생성 캐시 및 회수 가능 로컬 Drive 캐시 후보만 하나씩 안전 재검증 후 실행 (--confirmed 함께 지정 필수; 미지정 시 절대 삭제·회수하지 않음)')
+    chat.add_argument('--confirmed', action='store_true',
+                      help='--execute와 함께 지정해 명시적 실행 승인을 전달합니다 (단독 지정 불가)')
+    chat.add_argument('--target-gb', type=float, default=None,
+                      help='목표 총 여유 공간(GB, 1~10000); 미지정 시 저장된 goalGB 사용')
+    chat.add_argument('--recover-gb', type=float, default=None,
+                      help='현재 여유 공간 대비 추가 확보 목표(GB, 0 초과~10000)')
+    chat.add_argument('--max-actions', type=int, default=steward.CHAT_DEFAULT_MAX_ACTIONS,
+                      help=f'실행 시 최대 처리 후보 수 (1~{steward.CHAT_MAX_ACTIONS_LIMIT}, 기본 {steward.CHAT_DEFAULT_MAX_ACTIONS})')
+    chat.add_argument('--max-no-progress', type=int, default=steward.CHAT_DEFAULT_MAX_NO_PROGRESS,
+                      help=f'실측 여유 공간 증가 없음 허용 연속 횟수 (1~{steward.CHAT_MAX_NO_PROGRESS_LIMIT}, 기본 {steward.CHAT_DEFAULT_MAX_NO_PROGRESS})')
+    chat.add_argument('--timeout-ms', type=int, default=steward.ONLY_CHAT_TIMEOUT_MS,
+                      help='Only Chat 로컬 라우터 제한 시간(ms, 5000~120000)')
+    chat.add_argument('--router-url', default=None,
+                      help='Only Chat 루프백 주소 (기본 SPACEKEEPER_ONLY_CHAT_URL 또는 http://127.0.0.1:8899)')
+    chat.add_argument('--task-key', default=None,
+                      help='후보 탐색 범위를 정확한 공유 작업 키 하나로 제한 (실행 전 전체 작업 목록을 다시 확인)')
+    chat.add_argument('--json', action='store_true', help='기계 판독용 JSON')
+    apps = commands.add_parser('apps', help='설치 앱 크기와 최근 사용 증거 (읽기 전용)')
+    apps.add_argument('--limit', type=int, default=20)
+    apps.add_argument('--json', action='store_true')
+    recovery = commands.add_parser('recovery', help='복구 후보를 새로 확인')
+    recovery_commands = recovery.add_subparsers(dest='recovery_action', required=True)
+    scan = recovery_commands.add_parser('scan', help='로컬 복구 스캔')
+    scan.add_argument('--refresh', action='store_true', help='저장된 스캔 대신 새로 읽기')
+    scan.add_argument('--json', action='store_true')
+    cleanup = commands.add_parser('cleanup', help='생성된 정리 후보 미리보기')
+    cleanup_commands = cleanup.add_subparsers(dest='cleanup_action', required=True)
+    preview = cleanup_commands.add_parser('preview', help='후보와 보존 사유를 다시 계산; 삭제하지 않음')
+    preview.add_argument('--limit', type=int, default=20)
+    preview.add_argument('--json', action='store_true')
+    paths = commands.add_parser('paths', help='Space Keeper의 6시간 캐시된 큰 경로 조사 (읽기 전용)')
+    paths.add_argument('--limit', type=int, default=20)
+    paths.add_argument('--refresh', action='store_true', help='캐시 대신 지정된 저장소 경로를 다시 조사')
+    paths.add_argument('--json', action='store_true')
+    drill = commands.add_parser('drill', help='최근 Space Keeper 큰 경로의 바로 아래 항목 조사 (읽기 전용)')
+    drill.add_argument('--path', required=True, help='최근 paths 검사에서 나온 정확한 폴더 경로')
+    drill.add_argument('--limit', type=int, default=20)
+    drill.add_argument('--json', action='store_true')
+    tasks = commands.add_parser('tasks', help='공유 체크포인트 검색; 최신 결과만 표시')
+    tasks.add_argument('--query', default='')
+    tasks.add_argument('--limit', type=int, default=30)
+    tasks.add_argument('--json', action='store_true')
+    logs = commands.add_parser('chat-logs', help='Space Keeper 채팅 라우터 실행 로그 조회 (읽기 전용)')
+    logs.add_argument('--task', default='', help='특정 taskId만 표시')
+    logs.add_argument('--limit', type=int, default=50)
+    logs.add_argument('--json', action='store_true')
+    watchdog = commands.add_parser('watchdog', help='비웠던 공간 재증가 및 비정상 급증 감시 (읽기 전용)')
+    watchdog.add_argument('--json', action='store_true')
+    maintain = commands.add_parser('maintain', help='서버 없이 단독으로 유휴 캐시·로그 백업·Drive 캐시 회수 실행')
+    maintain.add_argument('--force', action='store_true')
+    maintain.add_argument('--json', action='store_true')
+    return parser
+
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
+    if hasattr(args, 'limit') and not 1 <= args.limit <= 100:
+        print('오류: --limit은 1~100이어야 합니다.', file=sys.stderr)
+        return 2
+    if args.area == 'chat':
+        if not args.question.strip():
+            print('오류: 질문이 비어 있습니다.', file=sys.stderr)
+            return 2
+        if args.confirmed and not args.execute:
+            if args.json:
+                _json({
+                    'status': 'error',
+                    'errorCode': 'invalid_arguments',
+                    'error': '--confirmed는 --execute와 함께 지정해야 합니다.',
+                })
+            else:
+                print('오류: --confirmed는 --execute와 함께 지정해야 합니다.', file=sys.stderr)
+            return 2
+        if args.target_gb is not None and args.recover_gb is not None:
+            print('오류: --target-gb와 --recover-gb는 동시에 지정할 수 없습니다.', file=sys.stderr)
+            return 2
+        if args.target_gb is not None and (not math.isfinite(args.target_gb) or not 1 <= args.target_gb <= 10000):
+            print('오류: --target-gb는 1~10000이어야 합니다.', file=sys.stderr)
+            return 2
+        if args.recover_gb is not None and (not math.isfinite(args.recover_gb) or not 0 < args.recover_gb <= 10000):
+            print('오류: --recover-gb는 0 초과 10000 이하이어야 합니다.', file=sys.stderr)
+            return 2
+        if not 1 <= args.max_actions <= steward.CHAT_MAX_ACTIONS_LIMIT:
+            print(f'오류: --max-actions는 1~{steward.CHAT_MAX_ACTIONS_LIMIT}이어야 합니다.', file=sys.stderr)
+            return 2
+        if not 1 <= args.max_no_progress <= steward.CHAT_MAX_NO_PROGRESS_LIMIT:
+            print(f'오류: --max-no-progress는 1~{steward.CHAT_MAX_NO_PROGRESS_LIMIT}이어야 합니다.', file=sys.stderr)
+            return 2
+        if not steward.ONLY_CHAT_MIN_TIMEOUT_MS <= args.timeout_ms <= steward.ONLY_CHAT_TIMEOUT_MS:
+            print(f'오류: --timeout-ms는 {steward.ONLY_CHAT_MIN_TIMEOUT_MS}~{steward.ONLY_CHAT_TIMEOUT_MS}이어야 합니다.', file=sys.stderr)
+            return 2
+    try:
+        if args.area == 'status':
+            result = _status()
+            if args.json:
+                _json(result)
+            else:
+                print(f"여유 공간 {result['freeGB']:.2f} GB / 목표 {result['goalGB']:.2f} GB")
+                print(f"목표까지 {result['shortfallGB']:.2f} GB · 다음 작업 허용 최대 {result['safePeakGiB']} GiB · 예약 {result['reservedGiB']} / 보호 한도 {result['reserveGiB']} GiB")
+                print(f"측정 {result['capturedAt']}")
+        elif args.area == 'chat':
+            result = _chat(args)
+            if args.json:
+                _json(result)
+            else:
+                route = result.get('route') or {}
+                usage = result.get('usage') or {}
+                mode_label = '실행 모드 (--execute --confirmed)' if result.get('execute') else '계획 전용 (삭제 없음)'
+                print(f"Space Keeper 채팅 복구 · {mode_label} · taskId={result.get('taskId')}")
+                print(f"라우터: {route.get('via') or '-'} · 모델 {route.get('model') or '-'} · 종료 사유 {result.get('stopReason')}")
+                if any(usage.get(k) is not None for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')):
+                    print(f"토큰: 입력 {usage.get('prompt_tokens', '-')} · 출력 {usage.get('completion_tokens', '-')} · 합계 {usage.get('total_tokens', '-')}")
+                print(f"여유 공간: {result['freeBeforeBytes'] / 1e9:.2f} GB -> {result['freeAfterBytes'] / 1e9:.2f} GB (실측 순회수 {result['netRecoveredBytes'] / 1e9:.3f} GB / 목표 {result['targetGB']:.2f} GB)")
+                plan = result.get('plan') or {}
+                if plan.get('summary'):
+                    print(f"요약: {plan['summary']}")
+                if plan.get('nextStep'):
+                    print(f"다음 단계: {plan['nextStep']}")
+                recs = result.get('recommendedCandidates') or []
+                print(f"검증된 추천 생성 캐시 후보 {len(recs)}개 (전체 최신 안전 후보 {result.get('candidateCount', 0)}개):")
+                for item in recs:
+                    print(f"- [{item['candidateId']}] {item['name']} · {item['kind']} · 추정 {_gib(item.get('allocatedBytes')):.3f} GiB · {item.get('reason', '')}")
+                drive_recs = result.get('recommendedDriveCandidates') or []
+                if drive_recs or result.get('driveCandidateCount', 0) > 0:
+                    print(f"Drive 로컬 캐시 후보 {result.get('driveCandidateCount', 0)}개 (회수 가능 {result.get('driveEvictableCount', 0)}개 · 상태 {result.get('driveRecoveryStatus') or '-'}) · 클라우드 원본 보존:")
+                    for item in drive_recs:
+                        size_text = f"{_gib(item.get('allocatedBytes')):.3f} GiB" if isinstance(item.get('allocatedBytes'), int) else '크기 미확인'
+                        print(f"- [{item['id']}] {item['name']} · {item['action']} · {size_text} · {item.get('providerStatus', '-')} · {item.get('reason', '')}")
+                drive_no_action = result.get('driveNoActionReasons') or []
+                if drive_no_action:
+                    print(f"Drive 미실행 사유 ({len(drive_no_action)}건):")
+                    for row in drive_no_action:
+                        print(f"- [{row.get('id', '-')}] {row.get('name', '-')} · {row.get('reasonCode', '-')} · {row.get('reason', '')}")
+                if result.get('actions'):
+                    print(f"실행 결과 ({len(result['actions'])}건):")
+                    for step in result['actions']:
+                        delta_gb = step.get('deltaBytes', 0) / 1e9
+                        detail = f" · 오류 {step.get('error')}" if step.get('error') else ''
+                        print(f"- #{step['stepIndex']} [{step['candidateId']}] {step['name']} · {step['status']} · 변화 {delta_gb:+.3f} GB{detail}")
+                print(f"상세 로그: spacekeeper chat-logs --task {result.get('taskId')}")
+            return 0 if result.get('status') == 'ok' else 1
+        elif args.area == 'chat-logs':
+            log_path = steward.STATE / 'chat-logs.jsonl'
+            rows = []
+            for source in (log_path.with_name(log_path.name + '.1'), log_path):
+                if source.exists():
+                    with source.open(encoding='utf-8') as stream:
+                        lines = stream.readlines()[-5000:]
+                    for line in lines:
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not args.task or row.get('taskId') == args.task:
+                            rows.append(row)
+            rows.sort(key=lambda row: row.get('at', ''))
+            rows = rows[-args.limit:]
+            if args.json:
+                _json({'status': 'ok', 'path': str(log_path), 'shown': len(rows), 'items': rows})
+            else:
+                print(f"Space Keeper 채팅 로그 · {len(rows)}건 · 읽기 전용 · 원문 context/Drive 파일 내용은 기록하지 않음")
+                for row in rows:
+                    stage = f" [{row['stage']}]" if row.get('stage') else ''
+                    print(f"{row.get('at', '?')} · {row.get('taskId', '?')} · {row.get('event', '?')}{stage} · {row.get('mode', '')} · HTTP {row.get('status', '-') } · {row.get('elapsedMs', '-')}ms")
+                    if row.get('endpoint') or row.get('route'):
+                        route = row.get('route') or {}
+                        print(f"  라우터: {row.get('endpoint') or route.get('via', '-')} · 모델 {route.get('model') or row.get('requestedModel', '-')} · 요청 {row.get('requestBytes', '-')}B / 응답 {row.get('responseBytes', '-')}B")
+                        if row.get('usage'):
+                            usage = row['usage']
+                            print(f"  토큰: 입력 {usage.get('prompt_tokens', '-')} · 출력 {usage.get('completion_tokens', '-')} · 합계 {usage.get('total_tokens', '-')}")
+                    if row.get('contextKeys'):
+                        print(f"  context keys: {', '.join(row['contextKeys'])} · 크기 {row.get('contextBytes', '-')}B (값/Drive 원문 미기록)")
+                    if row.get('candidateId'):
+                        delta = row.get('deltaBytes')
+                        delta_text = f" · 변화 {delta / 1e9:+.3f} GB" if isinstance(delta, int) else ''
+                        print(f"  후보: [{row['candidateId']}] {row.get('candidateKind', '')} · 상태 {row.get('status', '-')}{delta_text}")
+                    if row.get('stopReason'):
+                        print(f"  종료: {row['stopReason']} · 실행 {row.get('executedCount', 0)} · 삭제 {row.get('deletedCount', 0)} · 실패 {row.get('failedCount', 0)}")
+                    if row.get('question'):
+                        print(f"  요청: {row['question']}")
+                    if row.get('summary'):
+                        print(f"  응답 요약: {row['summary']}")
+                    if row.get('error') or row.get('errorCode'):
+                        code_prefix = f"[{row['errorCode']}] " if row.get('errorCode') else ''
+                        print(f"  오류: {code_prefix}{row.get('error', '')}")
+        elif args.area == 'apps':
+            rows = _apps()[:args.limit]
+            if args.json:
+                _json({'status': 'ok', 'shown': len(rows), 'items': rows})
+            else:
+                print('설치 앱 검토 목록 · 조회만 수행, 이동/삭제 없음')
+                for row in rows:
+                    use = row.get('lastUsedAt') or '기록 없음 · 미사용이라는 뜻은 아님'
+                    state = '실행 중' if row.get('running') else '종료됨'
+                    print(f"- {row['name']} {row.get('version') or ''} · {_gib(row.get('allocatedBytesEstimate')):.2f} GiB · {state} · 최근 사용 {use}")
+        elif args.area == 'recovery':
+            result = _scan(args.refresh)
+            if args.json:
+                _json(result)
+            else:
+                print(f"복구 스캔 · {result.get('observedAt', '시각 없음')} · 재사용={result.get('reused', False)} · 경고={result.get('warning') or '없음'}")
+                print(f"장치 {len(result.get('devices', []))}개 · 런타임 {len(result.get('runtimes', []))}개 · Drive 항목 {len(result.get('drive', []))}개")
+                print('이 명령은 후보만 조회합니다. Drive 로컬 캐시 회수는 spacekeeper chat --execute --confirmed 경로로만 수행합니다.')
+        elif args.area == 'paths':
+            result = _paths(args.refresh)
+            rows = result.get('items', [])[:args.limit]
+            if args.json:
+                _json({**result, 'candidateCount': len(result.get('items', [])), 'items': rows})
+            else:
+                state = '저장 결과 재사용' if result.get('reused') else '새로 조사'
+                incomplete = '있음' if result.get('incomplete') else '없음'
+                print(f"큰 경로 점검 · {state} · 후보 {len(result.get('items', []))}개 · 부분 누락 {incomplete} · 삭제 없음")
+                for row in rows:
+                    print(f"- {_gib(row.get('logicalBytes')):.2f} GiB · {Path(row.get('path', '')).name} · {row.get('reason', '크기 점검')}")
+                if result.get('note'):
+                    print(result['note'])
+        elif args.area == 'drill':
+            result = _drill(args.path)
+            rows = []
+            for row in result.get('items', [])[:args.limit]:
+                item = {key: row.get(key) for key in ('path', 'name', 'kind', 'logicalBytes', 'reason')}
+                if isinstance(row.get('appBundle'), dict):
+                    item['appBundle'] = row['appBundle']
+                rows.append(item)
+            if args.json:
+                _json({'status': result.get('status'), 'path': result.get('path'),
+                       'observedAt': result.get('observedAt'), 'incomplete': result.get('incomplete'),
+                       'candidateCount': len(result.get('items', [])), 'items': rows,
+                       'note': result.get('note', '')})
+            else:
+                print(f"하위 경로 조사 · 읽기 전용 · {result.get('observedAt', '시각 없음')} · 부분 누락={'있음' if result.get('incomplete') else '없음'}")
+                print(f"기준 경로: {result.get('path', '')}")
+                for row in rows:
+                    print(f"- {_gib(row.get('logicalBytes')):.2f} GiB · {row.get('kind', '항목')} · {row.get('name', '')}")
+                    print(f"  {row.get('path', '')} · {row.get('reason') or '추가 판단 근거 없음'}")
+                    if bundle := row.get('appBundle'):
+                        print(f"  작업 폴더 앱 묶음 · {bundle.get('displayName') or '이름 확인 불가'} · {bundle.get('bundleId') or 'ID 확인 불가'} · 버전 {bundle.get('version') or '확인 불가'}")
+                        print(f"  주의: {bundle.get('safetyNote') or '식별 상태가 불명확해 보존합니다.'}")
+                print(result.get('note', ''))
+        elif args.area == 'cleanup':
+            result = _cleanup_preview()
+            rows = result.get('items', [])[:args.limit]
+            if args.json:
+                _json({'status': 'ok', 'observedAt': result.get('observedAt'),
+                       'candidateCount': len(result.get('items', [])),
+                       'estimatedBytes': result.get('estimatedBytes', 0), 'items': rows,
+                       'preserved': result.get('preserved', [])[:args.limit],
+                       'inventory': result.get('inventory')})
+            else:
+                print(f"삭제 후보 미리보기 · 후보 {len(result.get('items', []))}개 · 보존 {len(result.get('preserved', []))}개 · 추정 {_gib(result.get('estimatedBytes')):.2f} GiB · 삭제 없음")
+                for row in rows:
+                    path = row.get('path') or '경로 확인 불가'
+                    print(f"- {_gib(row.get('allocatedBytes')):.3f} GiB · {row.get('kind', '생성 캐시')} · {Path(path).name}")
+                    print(f"  경로: {path}")
+                    if row.get('impact') or row.get('rebuild'):
+                        print(f"  영향: {row.get('impact') or '확인 필요'} · 재생성: {row.get('rebuild') or '확인 필요'}")
+                if result.get('note'):
+                    print(result['note'])
+                if not rows:
+                    print('현재 검증된 삭제 후보가 없습니다.')
+        elif args.area == 'watchdog':
+            result = space_watchdog.observe(steward.STATE)
+            if args.json:
+                _json(result)
+            else:
+                anomalies = result.get('anomalies', [])
+                print(f"비웠던 공간·급증 감시 · 기준 {result.get('baselineCount', 0)}개 · 감시 {result.get('monitoredCount', 0)}개 · 이상 {len(anomalies)}건")
+                for row in anomalies:
+                    print(f"[{row['severity'].upper()}] {row['label']} · {row['reason']}")
+                    print(f"  경로: {row['path']}")
+                if not anomalies:
+                    print('비정상 급증이나 비웠던 공간 재증가 이상이 감지되지 않았습니다.')
+                for row in result.get('topChanges', [])[:5]:
+                    delta_gb = row.get('deltaBytes', 0) / (1024 ** 3)
+                    print(f"  변화: {row['label']} ({delta_gb:+.2f} GiB)")
+        elif args.area == 'maintain':
+            result = space_auto_maintain.run(force=bool(args.force))
+            if args.json:
+                _json(result)
+            else:
+                print(f"단독 헤드룸 유지 ({result.get('status')}) · {result.get('freeBeforeGiB')} GiB -> {result.get('freeAfterGiB')} GiB")
+                if result.get('cleared'):
+                    print('정리됨:', ', '.join(result['cleared']))
+        else:
+            result = _task_rows(args.query, args.limit)
+            if args.json:
+                _json(result)
+            else:
+                print(f"완료·취소로 표시되지 않은 체크포인트 {result['notMarkedCompleteOrCancelled']}개 · 검색 {result['matched']}개 · 표시 {result['shown']}개")
+                for row in result['items']:
+                    print(f"- {row.get('title') or row['task']} [{row.get('state')}] · 다음: {row.get('next') or '미지정'}")
+        return 0
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        safe_message = steward.sanitize_chat_log_text(str(exc), max_len=240) or str(exc)
+        if args.area == 'chat' and getattr(args, 'json', False):
+            err_payload = {
+                'status': 'error',
+                'errorCode': exc.code if isinstance(exc, steward.ChatRecoveryError) else 'error',
+                'error': safe_message,
+            }
+            if isinstance(exc, steward.ChatRecoveryError) and exc.task_id:
+                err_payload['taskId'] = exc.task_id
+            _json(err_payload)
+        else:
+            print(f'오류: {safe_message}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

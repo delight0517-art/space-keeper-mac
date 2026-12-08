@@ -1,0 +1,9 @@
+output/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+.build/
+*.swp
+work/
+evidence/

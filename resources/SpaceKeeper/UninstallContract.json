@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "com.rogan.spacesteward",
+  "teamId": "V3J8MR637G",
+  "components": [
+    {
+      "kind": "userData",
+      "identifier": "legacy-state-folder",
+      "path": "Library/Application Support/SpaceSteward",
+      "cleanupPolicy": "preserve"
+    },
+    {
+      "kind": "userData",
+      "identifier": "application-preferences",
+      "path": "Library/Preferences/com.rogan.spacesteward.plist",
+      "cleanupPolicy": "preserve"
+    }
+  ]
+}

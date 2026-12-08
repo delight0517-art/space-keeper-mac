@@ -1,0 +1,219 @@
+{
+  "api_version": 1,
+  "contract_revision": 12,
+  "watch_allowlist": [],
+  "runtime_config_watch_allowlist": [
+    "design-tokens"
+  ],
+  "modules": [
+    {
+      "id": "design-tokens",
+      "path": "LiveAppearance.swift",
+      "version": "1.0.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": true,
+      "restart_required": false,
+      "auto_watch": false,
+      "runtime_config_path": "~/Library/Application Support/SpaceSteward/ui-theme.json",
+      "lifecycle": {
+        "initialize": "LiveAppearance.init",
+        "dispose": "LiveAppearance.deinit stops FSEventStream"
+      },
+      "update_boundary": "Theme JSON is observed and applied live; Swift implementation changes require a build and normal app restart."
+    },
+    {
+      "id": "chat-provider",
+      "path": "ChatGPTPlanAuth.swift",
+      "version": "1.1.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "ChatGPTPlanAuth.shared",
+        "dispose": "Normal app process exit"
+      },
+      "update_boundary": "Provider and auth code are compiled; app restart waits until the request is idle."
+    },
+    {
+      "id": "update-lifecycle",
+      "path": "UpdateLifecycle.swift",
+      "version": "1.0.0",
+      "api_version": 1,
+      "dependencies": [
+        "chat-provider"
+      ],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "SingleInstanceGuard per-bundle lock; installed updater reads the loaded bundle path, build and executable hash",
+        "dispose": "Normal app termination, unlock and owned PID cleanup"
+      },
+      "update_boundary": "One installed bundle ID is the active product runtime. Active operations and interactive auth reject normal quit; the body-mod updater preserves one rollback and never starts a parallel Dev/QA runtime. Lifecycle/auth code changes require a new manual safety proof before watch apply."
+    },
+    {
+      "id": "generated-cleanup",
+      "path": "generated_cleanup.py",
+      "version": "1.1.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Imported by steward.py command process",
+        "dispose": "Command process exit"
+      },
+      "update_boundary": "Python sources ship in the app bundle; candidate build and app restart are required."
+    },
+    {
+      "id": "recovery-scan",
+      "path": "recovery_scan.py",
+      "version": "1.0.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Imported by steward.py command process",
+        "dispose": "Command process exit"
+      },
+      "update_boundary": "Python sources ship in the app bundle; candidate build and app restart are required."
+    },
+    {
+      "id": "git-integration",
+      "path": "git_integration.py",
+      "version": "1.1.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Imported by steward.py command process",
+        "dispose": "Command process exit"
+      },
+      "update_boundary": "Python sources ship in the app bundle; candidate build and app restart are required."
+    },
+    {
+      "id": "application-inventory",
+      "path": "application_inventory.py",
+      "version": "1.2.1",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Explicit read-only app inventory or exact user-approved app removal from the storage chat",
+        "dispose": "Bounded inventory process exit or same-volume Trash move completion"
+      },
+      "update_boundary": "Inventory may include a code-signed app's self-declared, scope-checked uninstall resources and cleanup policies; this declaration is not independent ownership proof. One exact legacy Space Keeper state directory is allowlisted only for com.rogan.spacesteward. GPT receives only the bounded top-level inventory. Removal still requires a freshly revalidated user-selected Space Keeper-team app bundle; helper/service cleanup is not enabled, and user data is preserved."
+    },
+    {
+      "id": "storage-router",
+      "path": "steward.py",
+      "version": "1.5.6",
+      "api_version": 1,
+      "dependencies": [
+        "application-inventory",
+        "generated-cleanup",
+        "git-integration",
+        "recovery-scan"
+      ],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "One bounded steward.py command process per app action",
+        "dispose": "Command process exit after receipt and snapshot"
+      },
+      "update_boundary": "Python sources ship in the app bundle; storage snapshot remains bounded and secret-free. Drive backup uses only the dedicated drive.file remote and never falls back to broader remotes; candidate build and app restart are required."
+    },
+    {
+      "id": "settings-store",
+      "path": "SpaceKeeperSettingsStore.swift",
+      "version": "1.0.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Stateless settings IO runs on a worker queue",
+        "dispose": "Release the non-blocking settings lock after atomic write and readback"
+      },
+      "update_boundary": "Saved goal changes use the shared settings lock, atomic file replacement, and a readback check without launching Python."
+    },
+    {
+      "id": "bounded-process",
+      "path": "BoundedProcess.swift",
+      "version": "1.1.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Launched for one bounded storage, Drive context, or saved-goal command",
+        "dispose": "Command completion or bounded process-group termination after timeout"
+      },
+      "update_boundary": "Bounded inspection output is written to a private temporary file removed after completion. Cleanup and deletion commands remain uncancelled."
+    },
+    {
+      "id": "space-watchdog",
+      "path": "space_watchdog.py",
+      "version": "1.0.0",
+      "api_version": 1,
+      "dependencies": [],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "Imported by steward.py and spacekeeper CLI",
+        "dispose": "Command process exit"
+      },
+      "update_boundary": "Python module ships in the app bundle; candidate build and app restart are required."
+    },
+    {
+      "id": "macos-app-hub",
+      "path": "SpaceSteward.swift",
+      "version": "1.5.9",
+      "api_version": 1,
+      "dependencies": [
+        "chat-provider",
+        "settings-store",
+        "bounded-process",
+        "design-tokens",
+        "storage-router",
+        "update-lifecycle"
+      ],
+      "reloadable": false,
+      "restart_required": true,
+      "auto_watch": false,
+      "lifecycle": {
+        "initialize": "SpaceKeeperApp.init",
+      "dispose": "Normal installed-app quit after active-operation and authentication guards allow replacement"
+      },
+      "state": "The installed bundle ID owns canonical chat turns and draft preferences; legacy Dev/QA stores remain isolated and are not copied. Active cleanup and provider operations block restart.",
+      "update_boundary": "Changed source is compiled into an isolated candidate and applied to the single installed bundle through verified normal quit, rollback, and loaded-binary readback. Storage chat context, large-path review, and app inventory have bounded subprocess lifetimes; saved-goal settings are updated atomically by settings-store without a subprocess."
+    }
+  ],
+  "development_rebuild_watch_allowlist": [
+    "design-tokens",
+    "chat-provider",
+    "application-inventory",
+    "update-lifecycle",
+    "generated-cleanup",
+    "recovery-scan",
+    "git-integration",
+    "storage-router",
+    "settings-store",
+    "bounded-process",
+    "macos-app-hub"
+  ]
+}
